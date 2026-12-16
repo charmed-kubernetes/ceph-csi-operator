@@ -10,6 +10,7 @@ from typing import Any, Dict, List, Optional, Set, cast
 
 import charms.contextual_status as status
 import charms.operator_libs_linux.v0.apt as apt
+import httpx
 import ops
 import ops.manifests.literals as manifest_literals
 from charms.reconciler import Reconciler
@@ -116,7 +117,7 @@ class UpdateStatusHandler(ops.Object):
                 elif self.charm.is_default_storage_class_missing(default_scs):
                     fmt = self.charm.default_storage_fmt
                     warnings = f"'{fmt}' doesn't match any charm managed StorageClasses"
-            except ApiError:
+            except (ApiError, httpx.HTTPError):
                 logger.exception("Failed to list StorageClasses for status warnings")
 
             self.active_status.postfix = warnings
@@ -180,19 +181,29 @@ class CephCsiCharm(ops.CharmBase):
     def _list_resources(self, event: ops.ActionEvent) -> None:
         manifests = event.params.get("manifest", "")
         resources = event.params.get("resources", "")
-        self.collector.list_resources(event, manifests, resources)
+        try:
+            self.collector.list_resources(event, manifests, resources)
+        except (ManifestClientError, httpx.HTTPError) as e:
+            msg = f"Failed to list resources: {e}"
+            logger.warning(msg)
+            event.fail(msg)
 
     def _scrub_resources(self, event: ops.ActionEvent) -> None:
         manifests = event.params.get("manifest", "")
         resources = event.params.get("resources", "")
-        self.collector.scrub_resources(event, manifests, resources)
+        try:
+            self.collector.scrub_resources(event, manifests, resources)
+        except (ManifestClientError, httpx.HTTPError) as e:
+            msg = f"Failed to scrub resources: {e}"
+            logger.warning(msg)
+            event.fail(msg)
 
     def _sync_resources(self, event: ops.ActionEvent) -> None:
         manifests = event.params.get("manifest", "")
         resources = event.params.get("resources", "")
         try:
             self.collector.apply_missing_resources(event, manifests, resources)
-        except ManifestClientError as e:
+        except (ManifestClientError, httpx.HTTPError) as e:
             msg = "Failed to sync missing resources: "
             msg += " -> ".join(map(str, e.args))
             event.set_results({"result": msg})
@@ -238,7 +249,7 @@ class CephCsiCharm(ops.CharmBase):
         manifest, *_ = self.collector.manifests.values()
         try:
             manifest.client.delete(StorageClass, name=storage_class)
-        except ManifestClientError as e:
+        except (ManifestClientError, httpx.HTTPError) as e:
             msg = "Failed to delete storage class: "
             msg += " -> ".join(map(str, e.args))
             event.fail(msg)
@@ -365,6 +376,9 @@ class CephCsiCharm(ops.CharmBase):
             else:
                 logger.exception("Failed to create namespace '%s': %s", namespace, e)
                 return ops.WaitingStatus(f"Waiting for namespace: {namespace}")
+        except httpx.HTTPError as e:
+            logger.warning("Kubernetes API unreachable creating namespace '%s': %s", namespace, e)
+            return ops.WaitingStatus("Waiting for Kubernetes API")
         return None
 
     def check_namespace(self) -> None:
@@ -381,6 +395,10 @@ class CephCsiCharm(ops.CharmBase):
                 # surface any other errors besides not found
                 status.add(ops.WaitingStatus("Waiting for Kubernetes API"))
                 raise status.ReconcilerError("Waiting for Kubernetes API")
+        except httpx.HTTPError as e:
+            logger.warning("Kubernetes API unreachable: %s", e)
+            status.add(ops.WaitingStatus("Waiting for Kubernetes API"))
+            raise status.ReconcilerError("Waiting for Kubernetes API")
 
     @status.on_error(ops.WaitingStatus("Waiting for kubeconfig"))
     def _ceph_rbd_enabled(self) -> None:
@@ -479,7 +497,7 @@ class CephCsiCharm(ops.CharmBase):
             for manifest in self.collector.manifests.values():
                 try:
                     manifest.apply_manifests()
-                except ManifestClientError as e:
+                except (ManifestClientError, httpx.HTTPError) as e:
                     failure_msg = " -> ".join(map(str, e.args))
                     status.add(ops.WaitingStatus(failure_msg))
                     logger.warning("Encountered retriable installation error: %s", e)

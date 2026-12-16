@@ -9,6 +9,7 @@ import unittest.mock as mock
 
 import charms.contextual_status as status
 import charms.operator_libs_linux.v0.apt as apt
+import httpx
 import ops
 import pytest
 from lightkube.core.exceptions import ApiError
@@ -771,3 +772,80 @@ def test_update_status_ready_no_default(update_status_charm):
     assert update_status_charm.unit.status.name == "active"
     assert update_status_charm.app._backend._workload_version == "short-version"
     assert update_status_charm.app.status.message == "long-version"
+
+
+def test_check_namespace_api_unreachable(harness, lk_charm_client):
+    harness.begin()
+    lk_charm_client.get.side_effect = httpx.ConnectError("Connection refused")
+    with reconcile_this(harness, lambda _: harness.charm.check_namespace()):
+        harness.charm.on.install.emit()
+    assert harness.charm.unit.status.name == "waiting"
+    assert harness.charm.unit.status.message == "Waiting for Kubernetes API"
+
+
+def test_create_namespace_api_unreachable(harness, lk_charm_client, api_error_klass):
+    harness.set_leader(True)
+    harness.update_config({"create-namespace": True})
+    harness.begin()
+    not_found = api_error_klass()
+    not_found.status.code = 404
+    lk_charm_client.get.side_effect = not_found
+    lk_charm_client.create.side_effect = httpx.ConnectError("Connection refused")
+    with reconcile_this(harness, lambda _: harness.charm.check_namespace()):
+        harness.charm.on.install.emit()
+    assert harness.charm.unit.status.name == "waiting"
+    assert harness.charm.unit.status.message == "Waiting for Kubernetes API"
+
+
+@mock.patch("charm.CephCsiCharm.ceph_context", new_callable=mock.PropertyMock)
+def test_install_manifests_api_unreachable(ceph_context, harness, lk_client):
+    harness.begin()
+    ceph_context.return_value = {
+        "auth": "cephx",
+        "fsid": "12345",
+        "kubernetes_key": "123",
+        "mon_hosts": ["10.0.0.1"],
+        "user": "ceph-csi",
+        "provisioner_replicas": 3,
+        "enable_host_network": "false",
+        "fsname": None,
+    }
+    harness.charm.stored.config_hash = 0
+    lk_client.apply.side_effect = httpx.ConnectError("Connection refused")
+    with reconcile_this(harness, lambda _: harness.charm.install_manifests(1)):
+        harness.set_leader(True)
+    assert harness.charm.stored.config_hash == 0
+    assert harness.charm.unit.status.name == "waiting"
+    assert harness.charm.unit.status.message.endswith("Connection refused")
+
+
+@pytest.mark.parametrize("action", ["list-resources", "scrub-resources"])
+def test_action_resources_api_unreachable(harness, action):
+    harness.begin()
+    method = action.replace("-", "_")
+    with mock.patch.object(
+        harness.charm.collector, method, side_effect=httpx.ConnectError("Connection refused")
+    ):
+        with pytest.raises(ops.testing.ActionFailed) as exc:
+            harness.run_action(action, {})
+    verb = action.split("-")[0]
+    assert str(exc.value) == f"Failed to {verb} resources: Connection refused"
+
+
+def test_action_sync_resources_api_unreachable(harness):
+    harness.begin()
+    with mock.patch.object(
+        harness.charm.collector,
+        "apply_missing_resources",
+        side_effect=httpx.ConnectError("Connection refused"),
+    ):
+        action = harness.run_action("sync-resources", {})
+    assert action.results["result"] == "Failed to sync missing resources: Connection refused"
+
+
+def test_action_delete_storage_class_api_unreachable(harness, lk_client):
+    harness.begin_with_initial_hooks()
+    lk_client.delete.side_effect = httpx.ConnectError("Connection refused")
+    with pytest.raises(ops.testing.ActionFailed) as exc:
+        harness.run_action("delete-storage-class", {"name": "cephfs"})
+    assert str(exc.value) == "Failed to delete storage class: Connection refused"
